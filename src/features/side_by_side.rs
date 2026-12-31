@@ -1081,9 +1081,9 @@ index 1111111,2222222..3333333
 +++ b/file
 @@@ -1,4 -1,4 +1,3 @@@
   keep-a
- -from-parent1
+ -from-parent2
   middle
-- from-parent2
+- from-parent1
   keep-b
 ";
 
@@ -1135,10 +1135,71 @@ index 1111111,2222222..3333333
         .expect_after_header(
             r#"
             │  1 │  keep-a          │  1 │  keep-a
-            │  2 │ -from-parent1    │    │
+            │  2 │ -from-parent2    │    │
             │  2 │  middle          │  2 │  middle
-            │  3 │- from-parent2    │    │
+            │  3 │- from-parent1    │    │
             │  4 │  keep-b          │  3 │  keep-b"#,
+        );
+    }
+
+    #[test]
+    fn test_side_by_side_wrapped_committed_combined_diff() {
+        DeltaTest::with_args(&[
+            "--side-by-side",
+            "--width",
+            "36",
+            "--line-fill-method=spaces",
+            "--wrap-max-lines",
+            "4",
+        ])
+        .with_input(
+            "\
+diff --cc file
+index 1111111,2222222..3333333
+--- a/file
++++ b/file
+@@@ -1,2 -1,2 +1,1 @@@
+  keep
+ -abcdefghijklmnop
+",
+        )
+        .expect_after_header(
+            r#"
+            │  1 │  keep      │  1 │  keep
+            │  2 │ -abcdefghi↵│    │
+            │    │  jklmnop   │    │"#,
+        );
+    }
+
+    #[test]
+    fn test_side_by_side_octopus_combined_diff() {
+        DeltaTest::with_args(&[
+            "--side-by-side",
+            "--width",
+            "48",
+            "--line-fill-method=spaces",
+        ])
+        .with_input(
+            "\
+diff --cc file
+index e8be7ca,438a664,489f689..b648896
+--- a/file
++++ b/file
+@@@@ -1,5 -1,4 -1,4 +1,3 @@@@
+   keep-a
+- -from-p1
+   mid
+-- from-p2
+   keep-b
+",
+        )
+        .expect_after_header(
+            r#"
+            │  1 │   keep-a         │  1 │   keep-a
+            │  2 │- -from-p1        │    │
+            │  3 │   mid            │  2 │   mid
+            │  4 │-- from-p2        │    │
+            │  5 │   keep-b         │  3 │   keep-b"#,
         );
     }
 
