@@ -5,7 +5,7 @@ use regex::Regex;
 
 use crate::color::ColorMode::*;
 use crate::config;
-use crate::delta::State;
+use crate::delta::{DiffType, InMergeConflict, MergeParents, State};
 use crate::features::hyperlinks;
 use crate::features::side_by_side::ansifill::{self, ODD_PAD_CHAR};
 use crate::features::side_by_side::{Left, PanelSide, Right};
@@ -84,7 +84,7 @@ pub fn linenumbers_and_styles<'a>(
     config: &'a config::Config,
     increment: bool,
 ) -> Option<(MinusPlus<Option<usize>>, MinusPlus<Style>)> {
-    let nr_left = line_numbers_data.line_number[Left];
+    let nr_left = displayed_left_line_number(line_numbers_data, state, side_by_side_panel);
     let nr_right = line_numbers_data.line_number[Right];
     let (minus_style, zero_style, plus_style) = (
         config.line_numbers_style_minusplus[Minus],
@@ -119,6 +119,44 @@ pub fn linenumbers_and_styles<'a>(
         MinusPlus::new(numbers.0, numbers.1),
         MinusPlus::new(style, style),
     ))
+}
+
+/// Prefix of a committed combined-diff line (`diff --cc` / `git show` of a merge),
+/// one column per parent. Merge-conflict lines are excluded.
+pub fn combined_committed_prefix(state: &State) -> Option<&str> {
+    match state {
+        State::HunkMinus(
+            DiffType::Combined(MergeParents::Prefix(prefix), InMergeConflict::No),
+            _,
+        )
+        | State::HunkZero(
+            DiffType::Combined(MergeParents::Prefix(prefix), InMergeConflict::No),
+            _,
+        )
+        | State::HunkPlus(
+            DiffType::Combined(MergeParents::Prefix(prefix), InMergeConflict::No),
+            _,
+        ) => Some(prefix),
+        _ => None,
+    }
+}
+
+fn displayed_left_line_number(
+    line_numbers_data: &LineNumbersData,
+    state: &State,
+    side_by_side_panel: Option<PanelSide>,
+) -> usize {
+    if side_by_side_panel.is_some() {
+        if let Some(n) = line_numbers_data.combined_left_override {
+            return n;
+        }
+        if let Some(prefix) = combined_committed_prefix(state) {
+            if let Some(n) = line_numbers_data.combined_left_line_number(prefix) {
+                return n;
+            }
+        }
+    }
+    line_numbers_data.line_number[Left]
 }
 
 /// Return a vec of `ansi_term::ANSIGenericString`s representing the left and right fields of the
@@ -179,6 +217,13 @@ pub struct LineNumbersData<'a> {
     /// `format_data`, i.e. in the unified hunks of --side-by-side=hunk.
     pub unified_format_data: Option<MinusPlus<format::FormatStringData<'a>>>,
     pub line_number: MinusPlus<usize>,
+    /// In a combined diff, the current line number in each parent. Empty until
+    /// `initialize_hunk`. Unified diffs keep a single parent entry.
+    pub parent_line_number: Vec<usize>,
+    /// Left-side number for the combined-diff line being painted. Set while a
+    /// side-by-side minus/plus block is drawn, because those lines are painted
+    /// in alignment order rather than hunk order.
+    pub combined_left_override: Option<usize>,
     pub hunk_max_line_number_width: usize,
     pub plus_file: String,
 }
@@ -227,6 +272,14 @@ impl<'a> LineNumbersData<'a> {
         // file. In the case of merge commits, it may be longer.
         self.line_number =
             MinusPlus::new(line_numbers[0].0, line_numbers[line_numbers.len() - 1].0);
+        self.parent_line_number = if line_numbers.len() > 2 {
+            line_numbers[..line_numbers.len() - 1]
+                .iter()
+                .map(|(n, _)| *n)
+                .collect()
+        } else {
+            vec![line_numbers[0].0]
+        };
         let hunk_max_line_number = line_numbers.iter().map(|(n, d)| n + d).max().unwrap();
         self.hunk_max_line_number_width =
             1 + (hunk_max_line_number as f64).log10().floor() as usize;
@@ -275,6 +328,30 @@ impl<'a> LineNumbersData<'a> {
             format_data_width(&self.format_data[Left]),
             format_data_width(&self.format_data[Right]),
         )
+    }
+
+    /// Left-side number for a committed combined-diff line: the first parent
+    /// that still has a removed line, otherwise the first parent.
+    pub fn combined_left_line_number(&self, prefix: &str) -> Option<usize> {
+        if self.parent_line_number.is_empty() {
+            return None;
+        }
+        let parent = prefix.find('-').unwrap_or(0);
+        self.parent_line_number.get(parent).copied()
+    }
+
+    /// Advance each parent that owns this combined-diff line. Same rule as
+    /// `DiffLineMetadata::read_combined_line`.
+    pub fn advance_combined_parents(&mut self, prefix: &str) {
+        if self.parent_line_number.len() != prefix.len() {
+            return;
+        }
+        let column = if prefix.contains('-') { '-' } else { ' ' };
+        for (parent, c) in prefix.chars().enumerate() {
+            if c == column {
+                self.parent_line_number[parent] += 1;
+            }
+        }
     }
 }
 

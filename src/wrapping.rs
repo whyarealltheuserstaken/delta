@@ -9,8 +9,11 @@ use crate::fatal;
 use crate::config::Config;
 use crate::delta::DiffType;
 use crate::delta::State;
+use crate::features::line_numbers::combined_committed_prefix;
 use crate::features::line_numbers::{self, SideBySideLineWidth};
-use crate::features::side_by_side::{available_line_width, line_is_too_long, Left, Right};
+use crate::features::side_by_side::{
+    available_line_width_for_prefix, line_is_too_long, Left, Right,
+};
 use crate::minusplus::*;
 use crate::paint::LineSections;
 use crate::style::Style;
@@ -385,6 +388,7 @@ pub fn wrap_minusplus_block<'c: 'a, 'a>(
     alignment: &[(Option<usize>, Option<usize>)],
     line_width: &SideBySideLineWidth,
     wrapinfo: &'a MinusPlus<Vec<bool>>,
+    states: &MinusPlus<Vec<State>>,
 ) -> (
     Vec<(Option<usize>, Option<usize>)>,
     MinusPlus<Vec<State>>,
@@ -554,13 +558,19 @@ pub fn wrap_minusplus_block<'c: 'a, 'a>(
         };
 
         if minus_extended > 0 {
-            new_states[Left].push(State::HunkMinus(DiffType::Unified, None));
+            new_states[Left].push(wrapped_primary_state(
+                &states[Left][m_expected - 1],
+                State::HunkMinus(DiffType::Unified, None),
+            ));
             for _ in 1..minus_extended {
                 new_states[Left].push(State::HunkMinusWrapped);
             }
         }
         if plus_extended > 0 {
-            new_states[Right].push(State::HunkPlus(DiffType::Unified, None));
+            new_states[Right].push(wrapped_primary_state(
+                &states[Right][p_expected - 1],
+                State::HunkPlus(DiffType::Unified, None),
+            ));
             for _ in 1..plus_extended {
                 new_states[Right].push(State::HunkPlusWrapped);
             }
@@ -583,6 +593,7 @@ pub fn wrap_zero_block<'c: 'a, 'a>(
     syntax_style_sections: Vec<LineSections<'a, SyntectStyle>>,
     diff_style_sections: Vec<LineSections<'a, Style>>,
     line_numbers_data: &Option<&mut line_numbers::LineNumbersData>,
+    combined_prefix_width: usize,
 ) -> (
     Vec<State>,
     Vec<LineSections<'a, SyntectStyle>>,
@@ -592,7 +603,8 @@ pub fn wrap_zero_block<'c: 'a, 'a>(
     // but in rare cases the remaining panel width might differ due to the space the line
     // numbers take up.
     let line_width = if let Some(line_numbers_data) = line_numbers_data {
-        let width = available_line_width(config, line_numbers_data);
+        let width =
+            available_line_width_for_prefix(config, line_numbers_data, combined_prefix_width);
         std::cmp::min(width[Left], width[Right])
     } else {
         std::cmp::min(
@@ -645,6 +657,20 @@ pub fn wrap_zero_block<'c: 'a, 'a>(
         (states, syntax_style, diff_style)
     } else {
         (states, syntax_style_sections, diff_style_sections)
+    }
+}
+
+/// Keep a committed combined-diff prefix on the first row of a wrapped line.
+/// Other lines keep the unified state wrapping has always used, so raw-line
+/// inspection of wrapped unified diffs is unchanged.
+fn wrapped_primary_state(original: &State, unified: State) -> State {
+    if combined_committed_prefix(original).is_none() {
+        return unified;
+    }
+    match original {
+        State::HunkMinus(diff_type, _) => State::HunkMinus(diff_type.clone(), None),
+        State::HunkPlus(diff_type, _) => State::HunkPlus(diff_type.clone(), None),
+        _ => unified,
     }
 }
 

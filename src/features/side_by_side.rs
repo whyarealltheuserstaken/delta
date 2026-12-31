@@ -57,22 +57,41 @@ impl SideBySideData {
     }
 }
 
-pub fn available_line_width(
+pub fn available_line_width_for_prefix(
     config: &Config,
     data: &line_numbers::LineNumbersData,
+    combined_prefix_width: usize,
 ) -> line_numbers::SideBySideLineWidth {
     let line_numbers_width = data.formatted_width();
+    let prefix_width = if combined_prefix_width > 0 {
+        combined_prefix_width
+    } else {
+        config.keep_plus_minus_markers as usize
+    };
 
     // The width can be reduced by the line numbers and/or
-    // a possibly added/restored 1-wide "+/-/ " prefix.
+    // a possibly added/restored "+/-/ " prefix. Combined diffs keep one
+    // column per parent.
     let line_width = |side: PanelSide| {
         config.side_by_side_data[side]
             .width
             .saturating_sub(line_numbers_width[side])
-            .saturating_sub(config.keep_plus_minus_markers as usize)
+            .saturating_sub(prefix_width)
     };
 
     LeftRight::new(line_width(Left), line_width(Right))
+}
+
+fn combined_committed_prefix_width(states: &LeftRight<Vec<State>>) -> usize {
+    states[Left]
+        .iter()
+        .chain(states[Right].iter())
+        .find_map(line_numbers::combined_committed_prefix)
+        .map_or(0, str::len)
+}
+
+fn combined_committed_prefix_width_from_state(state: &State) -> usize {
+    line_numbers::combined_committed_prefix(state).map_or(0, str::len)
 }
 
 pub fn line_is_too_long(line: &str, line_width: usize) -> bool {
@@ -146,13 +165,17 @@ pub fn paint_minus_and_plus_lines_side_by_side(
         if config.wrap_config.max_lines == 1 {
             (false, LeftRight::default(), LeftRight::default())
         } else {
-            let line_width = available_line_width(config, line_numbers_data);
+            let prefix_width = combined_committed_prefix_width(&line_states);
+            let line_width =
+                available_line_width_for_prefix(config, line_numbers_data, prefix_width);
 
             let (should_wrap, long_lines) = has_long_lines(&lines, &line_width);
 
             (should_wrap, line_width, long_lines)
         }
     };
+
+    let prefix_width = combined_committed_prefix_width(&line_states);
 
     let (line_alignment, line_states, syntax_sections, diff_sections) = if should_wrap {
         // Calculated for syntect::highlighting::style::Style and delta::Style
@@ -163,6 +186,7 @@ pub fn paint_minus_and_plus_lines_side_by_side(
             &line_alignment,
             &line_width,
             &long_lines,
+            &line_states,
         )
     } else {
         (line_alignment, line_states, syntax_sections, diff_sections)
@@ -193,6 +217,18 @@ pub fn paint_minus_and_plus_lines_side_by_side(
         )
     });
 
+    // Minus and plus lines are painted in alignment order, which can pair a
+    // later plus line with an earlier minus line. Assign combined-diff left
+    // numbers in hunk order (all minus lines, then all plus lines) first.
+    let combined_left_numbers = if config.line_numbers {
+        LeftRight::new(
+            take_combined_left_numbers(&line_states[Left], line_numbers_data),
+            take_combined_left_numbers(&line_states[Right], line_numbers_data),
+        )
+    } else {
+        LeftRight::default()
+    };
+
     for (minus_line_index, plus_line_index) in line_alignment {
         let left_state = match minus_line_index {
             Some(i) => &line_states[Left][i],
@@ -201,6 +237,8 @@ pub fn paint_minus_and_plus_lines_side_by_side(
         if let (Some(oscs), Some(i)) = (&metadata_oscs, minus_line_index) {
             output_buffer.push_str(&oscs[Left][i]);
         }
+        line_numbers_data.combined_left_override =
+            minus_line_index.and_then(|i| combined_left_numbers[Left].get(i).copied().flatten());
         output_buffer.push_str(&paint_left_panel_minus_line(
             minus_line_index,
             &syntax_sections[Left],
@@ -210,6 +248,7 @@ pub fn paint_minus_and_plus_lines_side_by_side(
             &mut Some(line_numbers_data),
             bg_should_fill[Left],
             config,
+            prefix_width,
         ));
 
         let right_state = match plus_line_index {
@@ -219,6 +258,8 @@ pub fn paint_minus_and_plus_lines_side_by_side(
         if let (Some(oscs), Some(i)) = (&metadata_oscs, plus_line_index) {
             output_buffer.push_str(&oscs[Right][i]);
         }
+        line_numbers_data.combined_left_override =
+            plus_line_index.and_then(|i| combined_left_numbers[Right].get(i).copied().flatten());
         output_buffer.push_str(&paint_right_panel_plus_line(
             plus_line_index,
             &syntax_sections[Right],
@@ -228,7 +269,9 @@ pub fn paint_minus_and_plus_lines_side_by_side(
             &mut Some(line_numbers_data),
             bg_should_fill[Right],
             config,
+            prefix_width,
         ));
+        line_numbers_data.combined_left_override = None;
         output_buffer.push('\n');
 
         // HACK: The left line number is not getting incremented in `linenumbers_and_styles()`
@@ -249,6 +292,23 @@ pub fn paint_minus_and_plus_lines_side_by_side(
     }
 }
 
+/// Record the left-side number of each committed combined-diff line, advancing
+/// the per-parent counters in the order the lines were read.
+fn take_combined_left_numbers(
+    states: &[State],
+    line_numbers_data: &mut line_numbers::LineNumbersData,
+) -> Vec<Option<usize>> {
+    states
+        .iter()
+        .map(|state| {
+            let prefix = line_numbers::combined_committed_prefix(state)?;
+            let number = line_numbers_data.combined_left_line_number(prefix);
+            line_numbers_data.advance_combined_parents(prefix);
+            number
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_zero_lines_side_by_side<'a>(
     line: &str,
@@ -263,6 +323,7 @@ pub fn paint_zero_lines_side_by_side<'a>(
     background_color_extends_to_terminal_width: BgShouldFill,
 ) {
     let states = vec![State::HunkZero(DiffType::Unified, None)];
+    let prefix_width = combined_committed_prefix_width_from_state(line_state);
 
     let (states, syntax_style_sections, diff_style_sections) = wrap_zero_block(
         config,
@@ -271,6 +332,7 @@ pub fn paint_zero_lines_side_by_side<'a>(
         syntax_style_sections,
         diff_style_sections,
         line_numbers_data,
+        prefix_width,
     );
 
     for (line_index, ((syntax_sections, diff_sections), state)) in syntax_style_sections
@@ -290,10 +352,17 @@ pub fn paint_zero_lines_side_by_side<'a>(
             .map(|md| md.osc_for_line(if line_index == 0 { line_state } else { &state }))
             .unwrap_or_default();
         for panel_side in &[Left, Right] {
+            let state_for_numbers = if line_index == 0
+                && line_numbers::combined_committed_prefix(line_state).is_some()
+            {
+                line_state
+            } else {
+                &state
+            };
             let (mut panel_line, panel_line_is_empty) = Painter::paint_line(
                 &syntax_sections,
                 diff_sections,
-                &state,
+                state_for_numbers,
                 line_numbers_data,
                 Some(*panel_side),
                 painted_prefix.clone(),
@@ -314,6 +383,14 @@ pub fn paint_zero_lines_side_by_side<'a>(
             output_buffer.push_str(&panel_line);
         }
         output_buffer.push('\n');
+        if line_index == 0 && config.line_numbers {
+            if let (Some(prefix), Some(data)) = (
+                line_numbers::combined_committed_prefix(line_state),
+                line_numbers_data.as_mut(),
+            ) {
+                data.advance_combined_parents(prefix);
+            }
+        }
     }
 }
 
@@ -327,6 +404,7 @@ fn paint_left_panel_minus_line<'a>(
     line_numbers_data: &mut Option<&mut line_numbers::LineNumbersData>,
     background_color_extends_to_terminal_width: BgShouldFill,
     config: &Config,
+    combined_prefix_width: usize,
 ) -> String {
     let (mut panel_line, panel_line_is_empty) = paint_minus_or_plus_panel_line(
         line_index,
@@ -336,6 +414,7 @@ fn paint_left_panel_minus_line<'a>(
         line_numbers_data,
         Left,
         config,
+        combined_prefix_width,
     );
     pad_panel_line_to_width(
         &mut panel_line,
@@ -362,6 +441,7 @@ fn paint_right_panel_plus_line<'a>(
     line_numbers_data: &mut Option<&mut line_numbers::LineNumbersData>,
     background_color_extends_to_terminal_width: BgShouldFill,
     config: &Config,
+    combined_prefix_width: usize,
 ) -> String {
     let (mut panel_line, panel_line_is_empty) = paint_minus_or_plus_panel_line(
         line_index,
@@ -371,6 +451,7 @@ fn paint_right_panel_plus_line<'a>(
         line_numbers_data,
         Right,
         config,
+        combined_prefix_width,
     );
 
     pad_panel_line_to_width(
@@ -457,6 +538,7 @@ fn paint_minus_or_plus_panel_line<'a>(
     line_numbers_data: &mut Option<&mut line_numbers::LineNumbersData>,
     panel_side: PanelSide,
     config: &Config,
+    combined_prefix_width: usize,
 ) -> (String, bool) {
     let (empty_line_syntax_sections, empty_line_diff_sections) = (Vec::new(), Vec::new());
 
@@ -484,12 +566,30 @@ fn paint_minus_or_plus_panel_line<'a>(
             )
         };
 
-    let painted_prefix = match (config.keep_plus_minus_markers, panel_side, state) {
-        (true, _, State::HunkPlusWrapped) => Some(config.plus_style.paint(" ")),
-        (true, _, State::HunkMinusWrapped) => Some(config.minus_style.paint(" ")),
-        (true, Left, _) => Some(config.minus_style.paint("-")),
-        (true, Right, _) => Some(config.plus_style.paint("+")),
-        _ => None,
+    let painted_prefix = if let Some(prefix) = line_numbers::combined_committed_prefix(state) {
+        let style = if panel_side == Left {
+            config.minus_style
+        } else {
+            config.plus_style
+        };
+        Some(style.paint(prefix.to_string()))
+    } else if combined_prefix_width > 0
+        && matches!(state, State::HunkMinusWrapped | State::HunkPlusWrapped)
+    {
+        let style = if panel_side == Left {
+            config.minus_style
+        } else {
+            config.plus_style
+        };
+        Some(style.paint(" ".repeat(combined_prefix_width)))
+    } else {
+        match (config.keep_plus_minus_markers, panel_side, state) {
+            (true, _, State::HunkPlusWrapped) => Some(config.plus_style.paint(" ")),
+            (true, _, State::HunkMinusWrapped) => Some(config.minus_style.paint(" ")),
+            (true, Left, _) => Some(config.minus_style.paint("-")),
+            (true, Right, _) => Some(config.plus_style.paint("+")),
+            _ => None,
+        }
     };
 
     let (line, line_is_empty) = Painter::paint_line(
@@ -958,6 +1058,88 @@ index 1111111..2222222 100644
             .with_input(MIXED_ADDED_AND_NEW_FILE_DIFF)
             .expect_contains("\nextra1\n")
             .expect_contains("\nnew 1\n");
+    }
+
+    // `git show` of a merge whose parents each removed a different line, and
+    // whose resolution replaced both lines with one new line. See
+    // https://github.com/dandavison/delta/issues/1524.
+    const COMMITTED_MERGE_DIFF: &str = "\
+diff --cc file
+index 5716ca5,7601807..d90bda0
+--- a/file
++++ b/file
+@@@ -1,1 -1,1 +1,1 @@@
+- bar
+ -baz
+++quux
+";
+
+    const COMMITTED_MERGE_WITH_CONTEXT_DIFF: &str = "\
+diff --cc file
+index 1111111,2222222..3333333
+--- a/file
++++ b/file
+@@@ -1,4 -1,4 +1,3 @@@
+  keep-a
+ -from-parent1
+  middle
+- from-parent2
+  keep-b
+";
+
+    #[test]
+    fn test_side_by_side_committed_combined_diff_keeps_parent_prefixes() {
+        DeltaTest::with_args(&[
+            "--side-by-side",
+            "--width",
+            "40",
+            "--line-fill-method=spaces",
+        ])
+        .with_input(COMMITTED_MERGE_DIFF)
+        .expect_after_header(
+            r#"
+            │  1 │- bar         │    │
+            │  1 │ -baz         │    │
+            │    │              │  1 │++quux        "#,
+        );
+    }
+
+    #[test]
+    fn test_side_by_side_committed_combined_diff_without_line_numbers() {
+        DeltaTest::with_args(&[
+            "--side-by-side",
+            "--width",
+            "40",
+            "--line-fill-method=spaces",
+        ])
+        .set_config(|cfg| cfg.line_numbers = false)
+        .with_input(COMMITTED_MERGE_DIFF)
+        .expect_after_header(
+            r#"
+            #indent_mark
+            - bar               
+             -baz               
+                                ++quux              "#,
+        );
+    }
+
+    #[test]
+    fn test_side_by_side_committed_combined_diff_numbers_each_parent() {
+        DeltaTest::with_args(&[
+            "--side-by-side",
+            "--width",
+            "48",
+            "--line-fill-method=spaces",
+        ])
+        .with_input(COMMITTED_MERGE_WITH_CONTEXT_DIFF)
+        .expect_after_header(
+            r#"
+            │  1 │  keep-a          │  1 │  keep-a
+            │  2 │ -from-parent1    │    │
+            │  2 │  middle          │  2 │  middle
+            │  3 │- from-parent2    │    │
+            │  4 │  keep-b          │  3 │  keep-b"#,
+        );
     }
 
     const MIXED_ADDED_AND_NEW_FILE_DIFF: &str = "\
