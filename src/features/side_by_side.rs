@@ -1158,7 +1158,7 @@ diff --cc file
 index 1111111,2222222..3333333
 --- a/file
 +++ b/file
-@@@ -1,2 -1,2 +1,1 @@@
+@@@ -1,1 -1,2 +1,1 @@@
   keep
  -abcdefghijklmnop
 ",
